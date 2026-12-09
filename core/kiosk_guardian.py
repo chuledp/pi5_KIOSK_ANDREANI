@@ -659,9 +659,12 @@ def capture_and_lock_projector_edid(
     if not ok_w:
         return False, err_w
 
-    # En Raspberry Pi OS Bookworm (64-bit con auto_initramfs=1), el kernel carga vc4 desde initramfs:
+    # En Raspberry Pi OS Bookworm/Trixie (64-bit con auto_initramfs=1), el kernel carga vc4 desde initramfs:
     # debemos incluir /lib/firmware/edid/*.bin en el initramfs antes de activar drm.edid_firmware.
-    if update_initramfs and sys.platform.startswith("linux") and shutil.which("update-initramfs"):
+    update_initramfs_bin = shutil.which("update-initramfs")
+    if not update_initramfs_bin and os.path.exists("/usr/sbin/update-initramfs"):
+        update_initramfs_bin = "/usr/sbin/update-initramfs"
+    if update_initramfs and sys.platform.startswith("linux") and update_initramfs_bin:
         hooks_dir = os.path.dirname(INITRAMFS_EDID_HOOK_PATH)
         if os.path.isdir(hooks_dir):
             hook_script = (
@@ -680,7 +683,7 @@ def capture_and_lock_projector_edid(
             if not ok_h:
                 return False, f"EDID guardado en {target_file}, pero falló hook initramfs: {err_h}"
             _run_privileged(["chmod", "0755", INITRAMFS_EDID_HOOK_PATH], timeout=5.0)
-            res_init = _run_privileged(["update-initramfs", "-u"], timeout=120.0)
+            res_init = _run_privileged([update_initramfs_bin, "-u"], timeout=120.0)
             if res_init.returncode != 0:
                 err_i = res_init.stderr.decode("utf-8", errors="ignore").strip()
                 return (
@@ -827,7 +830,7 @@ def apply_projector_handshake_fix(
 
                 new_cfg = cfg_content
                 action_cfg = ""
-                if "KIOSK GUARDIAN: Handshake Proyectores" not in cfg_content and "hdmi_force_hotplug=1" not in cfg_content:
+                if "KIOSK GUARDIAN: Handshake Proyectores" not in cfg_content:
                     new_cfg = cfg_content.rstrip() + "\n" + block
                     action_cfg = f"HDMI Hotplug + Boost (7) bajo [all] inyectado en {os.path.basename(config_txt)}"
                 elif "config_hdmi_boost" not in cfg_content:
