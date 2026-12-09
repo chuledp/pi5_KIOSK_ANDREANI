@@ -435,11 +435,15 @@ except Exception:
 for cl in ['/boot/firmware/cmdline.txt', '/boot/cmdline.txt']:
     if os.path.exists(cl):
         try:
+            import re
             with open(cl, 'r') as f:
                 c = f.read()
-            if 'video=HDMI-A-1:' in c and 'D' in c:
+            has_d = bool(re.search(r'\\bvideo=HDMI-A-1:[^\\s]*D\\b', c))
+            has_hp = bool(re.search(r'\\bvc4\\.force_hotplug=[13]\\b', c))
+            has_edid = bool(re.search(r'\\bdrm\\.edid_firmware=HDMI-A-1:[^\\s]+', c))
+            if has_d and has_hp:
                 status['hdmi_kms_forced'] = True
-                status['hdmi_status_text'] = '✓ Handshake Blindado (Digital Continuo)'
+                status['hdmi_status_text'] = '✓ Handshake + EDID Blindado' if has_edid else '✓ Handshake KMS Blindado (vc4.force_hotplug + D)'
         except Exception:
             pass
         break
@@ -498,25 +502,42 @@ print(json.dumps(status))
         return False, stderr or stdout or "Error desactivando OverlayFS en la Pi"
 
     def apply_remote_projector_handshake(self, ip: str) -> Tuple[bool, str]:
-        """Inyecta parámetros de forzado de señal HDMI permanente en la Pi remota."""
+        """Inyecta parámetros de forzado de señal HDMI KMS (vc4.force_hotplug + D) y firmware en la Pi remota."""
         cmd = """sudo python3 -c "
-import os
+import glob, os, re
+
+dual = bool(glob.glob('/sys/class/drm/card*-HDMI-A-2/status'))
+hotplug_mask = '3' if dual else '1'
 
 for cl in ['/boot/firmware/cmdline.txt', '/boot/cmdline.txt']:
     if os.path.exists(cl):
         with open(cl, 'r') as f:
-            c = f.read().strip()
-        if 'video=HDMI-A-1:' not in c:
-            c += ' video=HDMI-A-1:1920x1080@60D video=HDMI-A-2:1920x1080@60D'
-            with open(cl, 'w') as f:
-                f.write(c + '\\n')
+            c = ' '.join(f.read().replace('\\r', ' ').replace('\\n', ' ').split())
+        if re.search(r'\\bvc4\\.force_hotplug=[0-9]+\\b', c):
+            c = re.sub(r'\\bvc4\\.force_hotplug=[0-9]+\\b', f'vc4.force_hotplug={hotplug_mask}', c)
+        else:
+            c += f' vc4.force_hotplug={hotplug_mask}'
+        if re.search(r'\\bvideo=HDMI-A-1:[^\\s]+', c):
+            c = re.sub(r'\\bvideo=HDMI-A-1:[^\\s]+', 'video=HDMI-A-1:1920x1080@60D', c)
+        else:
+            c += ' video=HDMI-A-1:1920x1080@60D'
+        if dual:
+            if re.search(r'\\bvideo=HDMI-A-2:[^\\s]+', c):
+                c = re.sub(r'\\bvideo=HDMI-A-2:[^\\s]+', 'video=HDMI-A-2:1920x1080@60D', c)
+            else:
+                c += ' video=HDMI-A-2:1920x1080@60D'
+        with open(cl, 'w') as f:
+            f.write(c + '\\n')
         break
 
 for cf in ['/boot/firmware/config.txt', '/boot/config.txt']:
     if os.path.exists(cf):
         with open(cf, 'r') as f:
             c = f.read()
-        block = '\\nhdmi_force_hotplug=1\\nhdmi_force_hotplug:0=1\\nhdmi_force_hotplug:1=1\\nhdmi_drive=2\\nhdmi_drive:0=2\\nhdmi_drive:1=2\\nconfig_hdmi_boost=7\\nconfig_hdmi_boost:0=7\\nconfig_hdmi_boost:1=7\\ndisable_overscan=1\\n'
+        if dual:
+            block = '\\n[all]\\nhdmi_force_hotplug=1\\nhdmi_force_hotplug:0=1\\nhdmi_force_hotplug:1=1\\nhdmi_drive=2\\nhdmi_drive:0=2\\nhdmi_drive:1=2\\nconfig_hdmi_boost=7\\nconfig_hdmi_boost:0=7\\nconfig_hdmi_boost:1=7\\ndisable_overscan=1\\n'
+        else:
+            block = '\\n[all]\\nhdmi_force_hotplug=1\\nhdmi_drive=2\\nconfig_hdmi_boost=7\\nhdmi_group=1\\nhdmi_mode=16\\ndisable_overscan=1\\n'
         if 'hdmi_force_hotplug=1' not in c:
             with open(cf, 'a') as f:
                 f.write(block)
@@ -525,6 +546,6 @@ print('HANDSHAKE_OK')
 " """
         code, stdout, stderr = self.run_command(ip, cmd, timeout=12)
         if "HANDSHAKE_OK" in stdout:
-            return True, "Handshake y señal HDMI continua configurados con éxito en la Pi."
+            return True, "Handshake KMS (vc4.force_hotplug + señal HDMI continua) configurado con éxito en la Pi."
         return False, stderr or stdout or "Error configurando handshake en la Pi"
 
