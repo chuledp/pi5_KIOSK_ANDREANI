@@ -13,6 +13,7 @@ from core.kiosk_guardian import (
     HDMIWatchdog,
     apply_projector_handshake_fix,
     capture_and_lock_projector_edid,
+    configure_boot_resilience,
     disable_phase_cut_protection,
     enable_phase_cut_protection,
     get_boot_config_paths,
@@ -36,6 +37,8 @@ class TestKioskGuardian(unittest.TestCase):
             "dual_hdmi",
             "overlayfs_active",
             "swap_disabled",
+            "boot_delay_configured",
+            "hw_watchdog_configured",
             "vc4_force_hotplug",
             "edid_locked",
             "sd_status_text",
@@ -56,7 +59,8 @@ class TestKioskGuardian(unittest.TestCase):
                 f.write("console=serial0,115200 console=tty1 root=PARTUUID=1234 fsck.repair=yes rootwait")
 
             with patch("core.kiosk_guardian.get_boot_config_paths", return_value=(cfg_path, cmd_path)), \
-                 patch("core.kiosk_guardian.has_dual_hdmi", return_value=True):
+                 patch("core.kiosk_guardian.has_dual_hdmi", return_value=True), \
+                 patch("core.kiosk_guardian.SYSTEMD_WATCHDOG_DIR", os.path.join(tmp_dir, "system.conf.d")):
                 ok, msg = apply_projector_handshake_fix("1920x1080@60", lock_edid=False)
                 self.assertTrue(ok)
                 self.assertIn("HANDSHAKE", msg)
@@ -87,7 +91,8 @@ class TestKioskGuardian(unittest.TestCase):
                 f.write("console=tty1 root=PARTUUID=ABCD-02 video=HDMI-A-1:1920x1080@60 rootwait")
 
             with patch("core.kiosk_guardian.get_boot_config_paths", return_value=(cfg_path, cmd_path)), \
-                 patch("core.kiosk_guardian.has_dual_hdmi", return_value=False):
+                 patch("core.kiosk_guardian.has_dual_hdmi", return_value=False), \
+                 patch("core.kiosk_guardian.SYSTEMD_WATCHDOG_DIR", os.path.join(tmp_dir, "system.conf.d")):
                 # Antes de aplicar, NO debe dar falso positivo por la 'D' de PARTUUID
                 st_before = get_system_hardening_status()
                 self.assertFalse(st_before["hdmi_kms_forced"])
@@ -108,6 +113,8 @@ class TestKioskGuardian(unittest.TestCase):
                     cfg_res = f.read()
                 self.assertIn("[all]", cfg_res)
                 self.assertIn("hdmi_force_hotplug=1", cfg_res)
+                self.assertIn("boot_delay=5", cfg_res)
+                self.assertIn("dtparam=watchdog=on", cfg_res)
                 self.assertNotIn("hdmi_force_hotplug:1=1", cfg_res)
 
                 st_after = get_system_hardening_status()
@@ -146,14 +153,42 @@ class TestKioskGuardian(unittest.TestCase):
                 self.assertIn("drm.edid_firmware=HDMI-A-1:edid/projector-hdmi1.bin", cmd_res)
                 self.assertEqual(len(cmd_res.strip().splitlines()), 1)
 
-    def test_phase_cut_protection_call(self):
-        ok, msg = enable_phase_cut_protection()
-        self.assertTrue(ok)
-        self.assertIsInstance(msg, str)
+    def test_configure_boot_resilience(self):
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            cfg_path = os.path.join(tmp_dir, "config.txt")
+            cmd_path = os.path.join(tmp_dir, "cmdline.txt")
+            sd_dir = os.path.join(tmp_dir, "system.conf.d")
+            with open(cfg_path, "w", encoding="utf-8") as f:
+                f.write("# Pi 3 config\n[pi4]\nmax_framebuffers=2\n")
+            with open(cmd_path, "w", encoding="utf-8") as f:
+                f.write("console=tty1 rootwait\n")
 
-        ok_dis, msg_dis = disable_phase_cut_protection()
-        self.assertIsInstance(ok_dis, bool)
-        self.assertIsInstance(msg_dis, str)
+            with patch("core.kiosk_guardian.get_boot_config_paths", return_value=(cfg_path, cmd_path)):
+                ok, msg = configure_boot_resilience(boot_delay=5, watchdog_sec=15, systemd_conf_dir=sd_dir)
+                self.assertTrue(ok, msg)
+
+                with open(cfg_path, "r", encoding="utf-8") as f:
+                    cfg_res = f.read()
+                self.assertIn("[all]", cfg_res)
+                self.assertIn("boot_delay=5", cfg_res)
+                self.assertIn("dtparam=watchdog=on", cfg_res)
+
+                wd_file = os.path.join(sd_dir, "kiosk-watchdog.conf")
+                self.assertTrue(os.path.isfile(wd_file))
+                with open(wd_file, "r", encoding="utf-8") as f:
+                    wd_res = f.read()
+                self.assertIn("RuntimeWatchdogSec=15s", wd_res)
+                self.assertIn("ShutdownWatchdogSec=10min", wd_res)
+
+    def test_phase_cut_protection_call(self):
+        with patch("core.kiosk_guardian.sys.platform", "darwin"):
+            ok, msg = enable_phase_cut_protection()
+            self.assertTrue(ok)
+            self.assertIsInstance(msg, str)
+
+            ok_dis, msg_dis = disable_phase_cut_protection()
+            self.assertIsInstance(ok_dis, bool)
+            self.assertIsInstance(msg_dis, str)
 
     def test_hdmi_watchdog_lifecycle(self):
         watchdog = HDMIWatchdog(check_interval=0.2)

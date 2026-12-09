@@ -36,12 +36,17 @@ EDID_MAGIC_HEADER = b"\x00\xff\xff\xff\xff\xff\xff\x00"
 EDID_FIRMWARE_SUBDIR = "edid"
 EDID_DEFAULT_FILENAME = "projector-hdmi1.bin"
 INITRAMFS_EDID_HOOK_PATH = "/etc/initramfs-tools/hooks/kiosk-edid"
+SYSTEMD_WATCHDOG_DIR = "/etc/systemd/system.conf.d"
+SYSTEMD_WATCHDOG_FILENAME = "kiosk-watchdog.conf"
 
 RE_HDMI1_D = re.compile(r"\bvideo=HDMI-A-1:[^\s]*D\b")
 RE_HDMI1_TOKEN = re.compile(r"\bvideo=HDMI-A-1:[^\s]+")
 RE_HDMI2_TOKEN = re.compile(r"\bvideo=HDMI-A-2:[^\s]+")
 RE_VC4_HOTPLUG = re.compile(r"\bvc4\.force_hotplug=([0-9]+)\b")
 RE_EDID_FIRMWARE = re.compile(r"\bdrm\.edid_firmware=HDMI-A-1:[^\s]+")
+RE_BOOT_DELAY = re.compile(r"^\s*boot_delay\s*=\s*([0-9]+)", re.MULTILINE)
+RE_HW_WATCHDOG = re.compile(r"^\s*dtparam\s*=\s*watchdog\s*=\s*on\b", re.MULTILINE)
+RE_RUNTIME_WATCHDOG = re.compile(r"^\s*RuntimeWatchdogSec\s*=\s*[1-9]", re.MULTILINE)
 
 
 def get_pi_model() -> str:
@@ -344,6 +349,23 @@ def get_system_hardening_status() -> Dict[str, Any]:
 
     hdmi_hotplug_forced = "hdmi_force_hotplug=1" in config_content
     hdmi_boost_set = "config_hdmi_boost=" in config_content
+    boot_delay_configured = bool(RE_BOOT_DELAY.search(config_content))
+    hw_watchdog_dtparam = bool(RE_HW_WATCHDOG.search(config_content))
+
+    hw_watchdog_systemd = False
+    for wd_conf in (
+        os.path.join(SYSTEMD_WATCHDOG_DIR, SYSTEMD_WATCHDOG_FILENAME),
+        "/etc/systemd/system.conf",
+    ):
+        if os.path.exists(wd_conf):
+            try:
+                with open(wd_conf, "r", encoding="utf-8", errors="ignore") as f:
+                    if RE_RUNTIME_WATCHDOG.search(f.read()):
+                        hw_watchdog_systemd = True
+                        break
+            except Exception:
+                pass
+    hw_watchdog_configured = hw_watchdog_dtparam and hw_watchdog_systemd
 
     # Evaluación global de protección contra corte de luz y proyectores
     fully_protected = overlay_active and swap_off and fsck_autorepair
@@ -375,6 +397,8 @@ def get_system_hardening_status() -> Dict[str, Any]:
         "boot_readonly": boot_ro,
         "swap_disabled": swap_off,
         "fsck_autorepair": fsck_autorepair,
+        "boot_delay_configured": boot_delay_configured,
+        "hw_watchdog_configured": hw_watchdog_configured,
         "hdmi_hotplug_forced": hdmi_hotplug_forced,
         "hdmi_boost_configured": hdmi_boost_set,
         "hdmi_kms_forced": kms_force_hdmi,
@@ -388,6 +412,94 @@ def get_system_hardening_status() -> Dict[str, Any]:
         "config_txt_path": config_txt,
         "cmdline_txt_path": cmdline_txt
     }
+
+
+def configure_boot_resilience(
+    boot_delay: int = 5,
+    watchdog_sec: int = 15,
+    systemd_conf_dir: Optional[str] = None
+) -> Tuple[bool, str]:
+    """
+    Configura resiliencia de arranque frente a cortes/subidas de térmica en sala de exposición:
+    1. 'boot_delay=5' bajo [all] en config.txt: retrasa el inicio del kernel 5 segundos para
+       dejar estabilizar la tensión 5V tras el pico de arranque de proyectores y luces.
+    2. Hardware Watchdog BCM2835/2837 ('dtparam=watchdog=on' en config.txt + drop-in de systemd
+       RuntimeWatchdogSec=15s en /etc/systemd/system.conf.d/kiosk-watchdog.conf): si el sistema
+       se cuelga al arrancar o en operación, el hardware reinicia automáticamente la Pi a los 15 s.
+    """
+    safe_delay = max(0, min(30, int(boot_delay)))
+    # Límite físico del hardware watchdog Broadcom (bcm2835_wdt): 15 segundos máximo
+    safe_wd = max(5, min(15, int(watchdog_sec)))
+    target_sd_dir = systemd_conf_dir or SYSTEMD_WATCHDOG_DIR
+
+    config_txt, _ = get_boot_config_paths()
+    actions: List[str] = []
+    errors: List[str] = []
+
+    # 1. config.txt: boot_delay + dtparam=watchdog=on bajo [all]
+    if config_txt and os.path.exists(config_txt):
+        remounted = _ensure_boot_writable()
+        try:
+            with open(config_txt, "r", encoding="utf-8", errors="ignore") as f:
+                cfg_content = f.read()
+
+            lines_to_add: List[str] = []
+            if not RE_BOOT_DELAY.search(cfg_content):
+                lines_to_add.append(f"boot_delay={safe_delay}")
+            if not RE_HW_WATCHDOG.search(cfg_content):
+                lines_to_add.append("dtparam=watchdog=on")
+
+            if lines_to_add:
+                block = (
+                    "\n[all]\n"
+                    "# KIOSK GUARDIAN: Estabilidad de arranque (térmica) y Hardware Watchdog\n"
+                    + "\n".join(lines_to_add)
+                    + "\n"
+                )
+                ok_cf, err_cf = _write_file_privileged(config_txt, cfg_content.rstrip() + "\n" + block)
+                if ok_cf:
+                    actions.append(f"{', '.join(lines_to_add)} añadidos bajo [all] en {os.path.basename(config_txt)}")
+                else:
+                    errors.append(err_cf)
+        except Exception as e:
+            errors.append(f"Error actualizando {config_txt} con boot_delay/watchdog: {e}")
+        finally:
+            _restore_boot_ro(remounted)
+
+    # 2. systemd drop-in: RuntimeWatchdogSec=15s + ShutdownWatchdogSec=10min
+    run_systemd_write = sys.platform.startswith("linux") or (systemd_conf_dir is not None)
+    if run_systemd_write:
+        ok_dir, err_dir = _mkdir_privileged(target_sd_dir)
+        if not ok_dir:
+            errors.append(err_dir)
+        else:
+            wd_path = os.path.join(target_sd_dir, SYSTEMD_WATCHDOG_FILENAME)
+            wd_content = (
+                "# Kiosk Guardian: Hardware Watchdog automático (BCM2835/2837/2711)\n"
+                "[Manager]\n"
+                f"RuntimeWatchdogSec={safe_wd}s\n"
+                "ShutdownWatchdogSec=10min\n"
+            )
+            need_write = True
+            if os.path.exists(wd_path):
+                try:
+                    with open(wd_path, "r", encoding="utf-8", errors="ignore") as f:
+                        if f.read() == wd_content:
+                            need_write = False
+                except Exception:
+                    pass
+            if need_write:
+                ok_wd, err_wd = _write_file_privileged(wd_path, wd_content)
+                if ok_wd:
+                    actions.append(f"Watchdog de hardware systemd ({safe_wd}s) configurado en {wd_path}")
+                else:
+                    errors.append(err_wd)
+
+    if errors:
+        return False, "Error configurando boot_delay/watchdog: " + "; ".join(errors)
+    if not actions:
+        return True, f"Resiliencia de arranque (boot_delay={safe_delay} y Hardware Watchdog {safe_wd}s) ya estaba activa."
+    return True, "; ".join(actions)
 
 
 def enable_phase_cut_protection() -> Tuple[bool, str]:
@@ -455,6 +567,13 @@ def enable_phase_cut_protection() -> Tuple[bool, str]:
             errors.append(f"Error modificando cmdline.txt: {e}")
         finally:
             _restore_boot_ro(remounted)
+
+    # 3b. Resiliencia de arranque ante picos de térmica (boot_delay=5 + Hardware Watchdog 15s)
+    ok_res, msg_res = configure_boot_resilience(boot_delay=5, watchdog_sec=15)
+    if ok_res:
+        actions_taken.append(msg_res)
+    else:
+        errors.append(msg_res)
 
     # 4. Habilitar OverlayFS y Boot Read-Only vía raspi-config
     if shutil.which("raspi-config"):
@@ -731,7 +850,15 @@ def apply_projector_handshake_fix(
     finally:
         _restore_boot_ro(remounted)
 
-    # 3. Opcional: Capturar y fijar el EDID vivo del proyector si está conectado y entregando EDID válido
+    # 3. Configurar resiliencia de arranque (boot_delay=5 + Hardware Watchdog 15s)
+    if not errors:
+        ok_res, msg_res = configure_boot_resilience(boot_delay=5, watchdog_sec=15)
+        if ok_res and "ya estaba activa" not in msg_res:
+            actions.append(msg_res)
+        elif not ok_res:
+            notes.append(msg_res)
+
+    # 4. Opcional: Capturar y fijar el EDID vivo del proyector si está conectado y entregando EDID válido
     if lock_edid and sys.platform.startswith("linux") and not errors:
         live_edid = read_live_edid("HDMI-A-1")
         if live_edid:
@@ -911,6 +1038,7 @@ def _cli():
     parser.add_argument("--resolution", default="1920x1080@60", help="Resolución HDMI forzada (default: 1920x1080@60).")
     parser.add_argument("--no-edid", action="store_true", help="No capturar/fijar EDID al ejecutar --fix-hdmi.")
     parser.add_argument("--capture-edid", action="store_true", help="Captura y bloquea el EDID vivo del proyector.")
+    parser.add_argument("--boot-resilience", action="store_true", help="Configura boot_delay=5 y Hardware Watchdog (15s).")
     parser.add_argument("--protect-sd", action="store_true", help="Activa protección OverlayFS / Read-Only.")
     parser.add_argument("--unprotect-sd", action="store_true", help="Desactiva OverlayFS (Modo Mantenimiento).")
 
@@ -922,6 +1050,10 @@ def _cli():
         sys.exit(0 if ok else 1)
     elif args.capture_edid:
         ok, msg = capture_and_lock_projector_edid()
+        print(msg)
+        sys.exit(0 if ok else 1)
+    elif args.boot_resilience:
+        ok, msg = configure_boot_resilience()
         print(msg)
         sys.exit(0 if ok else 1)
     elif args.protect_sd:
