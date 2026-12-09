@@ -1,15 +1,16 @@
 #!/usr/bin/env bash
 # ========================================================
-# Instalador rápido vía One-Liner para Raspberry Pi 5 + Focusrite Scarlett 8i6
+# Instalador rápido vía One-Liner para Raspberry Pi (Pi 3 / Pi 4 / Pi 5)
 # Uso:
-#   curl -sSL https://raw.githubusercontent.com/chuledp/pi5_KIOSK_ANDREANI/Pi%2BScarlett/quick-install.sh | bash
+#   curl -sSL https://raw.githubusercontent.com/chuledp/pi5_KIOSK_ANDREANI/main/quick-install.sh | bash
+#   (Opcional: pasar otra rama como primer argumento)
 # ========================================================
 
 TARGET_DIR="$HOME/vlc-autoplay-studio"
 REPO_URL="https://github.com/chuledp/pi5_KIOSK_ANDREANI.git"
-BRANCH="Pi+Scarlett"
+BRANCH="${1:-main}"
 
-echo "=== Instalador Rápido AutoPlay Studio (Pi 5 + Focusrite Scarlett 8i6) ==="
+echo "=== Instalador Rápido AutoPlay Studio (Kiosk Guardian - Rama: $BRANCH) ==="
 
 # 1. Instalar dependencias principales (git, mpv, vlc, python3-tk, alsa-utils)
 echo "Verificando dependencias del sistema (git, mpv, vlc, python3-tk, alsa-utils)..."
@@ -55,8 +56,8 @@ fi
 chmod +x install.sh app.py run.sh 2>/dev/null || true
 ./install.sh || true
 
-# 5. Configurar Handshake HDMI blindado para proyectores (evitar pantalla negra si el proyector se enciende después)
-echo "Configurando handshake HDMI y Hotplug para proyectores..."
-python3 -c "from core.kiosk_guardian import apply_projector_handshake_fix; ok, msg = apply_projector_handshake_fix(); print(msg)" 2>/dev/null || true
+# 5. Configurar Handshake HDMI + vc4.force_hotplug + EDID para proyectores (requiere sudo para /boot y /lib/firmware)
+echo "Configurando handshake HDMI (KMS + vc4.force_hotplug + EDID) para proyectores..."
+sudo python3 -m core.kiosk_guardian --fix-hdmi || echo "⚠️ No se pudo aplicar el blindaje HDMI automáticamente. Ejecutá: cd $TARGET_DIR && sudo python3 -m core.kiosk_guardian --fix-hdmi"
 
-echo "=== ¡Listo! Ya podés usar AutoPlay Studio (Edición Pi+Scarlett) desde tu Escritorio ==="
+echo "=== ¡Listo! Reiniciá la Raspberry Pi (sudo reboot) para aplicar el handshake HDMI ==="

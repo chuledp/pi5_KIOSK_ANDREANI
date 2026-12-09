@@ -1587,18 +1587,25 @@ class VLCAutoPlayApp(tk.Tk):
         self.update_guardian_status()
 
     def action_apply_projector_handshake(self):
+        selected_res = "1920x1080@60"
+        if hasattr(self, "var_dual_res"):
+            raw_res = (self.var_dual_res.get() or "").strip()
+            if raw_res and raw_res != "auto":
+                selected_res = raw_res if "@" in raw_res else f"{raw_res}@60"
+
         confirm = messagebox.askyesno(
-            "Blindar Handshake de Proyectores",
-            "¿Deseás configurar el kernel y firmware para forzar la sincronización con proyectores?\n\n"
-            "• Forzará la señal digital HDMI activa permanentemente en el driver DRM (video=HDMI-A-1:...D).\n"
-            "• Forzará reloj HDMI continuo y amplificará la señal para cables largos (config_hdmi_boost=7).\n"
-            "• Soluciona el problema de tener que encender el proyector antes que la Raspberry Pi.\n\n"
+            "Blindar Handshake y EDID de Proyectores",
+            "¿Deseás configurar el kernel KMS (64-bit) y firmware para blindar la señal HDMI?\n\n"
+            f"• Activará vc4.force_hotplug + señal digital permanente (video=HDMI-A-1:{selected_res}D).\n"
+            "• Si el proyector está dando imagen ahora, capturará y congelará su EDID en /lib/firmware/edid/.\n"
+            "• Agregará hdmi_force_hotplug=1 y config_hdmi_boost=7 bajo [all] en config.txt.\n"
+            "• Soluciona el problema de proyectores siempre encendidos que requieren desenchufar la Pi.\n\n"
             "¿Aplicar configuración ahora?",
             icon="question"
         )
         if not confirm:
             return
-        ok, msg = apply_projector_handshake_fix()
+        ok, msg = apply_projector_handshake_fix(resolution=selected_res, lock_edid=True)
         if ok:
             messagebox.showinfo("Handshake Blindado", msg)
         else:

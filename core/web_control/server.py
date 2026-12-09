@@ -336,8 +336,22 @@ class WebControlServer:
         """
         Despacha un comando de control a toda la red, a un piso o a una Raspberry Pi individual.
         """
-        # 1. Comandos de Sistema Críticos (Apagado / Reinicio)
-        if action in ("shutdown", "reboot"):
+        # 1. Comandos de Sistema Críticos y Kiosk Guardian (Apagado / Reinicio / Blindaje SD / Handshake HDMI)
+        system_actions = (
+            "shutdown",
+            "reboot",
+            "enable_phase_cut",
+            "enable_phase_cut_protection",
+            "protect_sd",
+            "disable_phase_cut",
+            "disable_phase_cut_protection",
+            "unprotect_sd",
+            "fix_handshake",
+            "apply_projector_handshake",
+            "projector_handshake",
+            "capture_edid",
+        )
+        if action in system_actions:
             return self._dispatch_system_action(action, target, floor, device_id)
 
         # 2. Mapeo de acción a ruta OSC y argumentos
@@ -453,6 +467,14 @@ class WebControlServer:
             try:
                 from core.kiosk_guardian import apply_projector_handshake_fix
                 ok, msg = apply_projector_handshake_fix()
+                return {"success": ok, "message": msg}
+            except Exception as e:
+                return {"success": False, "error": str(e)}
+
+        if action == "capture_edid":
+            try:
+                from core.kiosk_guardian import capture_and_lock_projector_edid
+                ok, msg = capture_and_lock_projector_edid()
                 return {"success": ok, "message": msg}
             except Exception as e:
                 return {"success": False, "error": str(e)}
