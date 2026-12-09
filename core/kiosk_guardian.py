@@ -683,7 +683,17 @@ def capture_and_lock_projector_edid(
             if not ok_h:
                 return False, f"EDID guardado en {target_file}, pero falló hook initramfs: {err_h}"
             _run_privileged(["chmod", "0755", INITRAMFS_EDID_HOOK_PATH], timeout=5.0)
-            res_init = _run_privileged([update_initramfs_bin, "-u"], timeout=120.0)
+            initramfs_cmd = [update_initramfs_bin, "-u"]
+            if hasattr(os, "uname"):
+                initramfs_cmd.extend(["-k", os.uname().release])
+            try:
+                res_init = _run_privileged(initramfs_cmd, timeout=300.0)
+            except subprocess.TimeoutExpired:
+                return (
+                    False,
+                    f"EDID guardado en {target_file}, pero 'update-initramfs' excedió el tiempo límite (300s). "
+                    "No se agregó drm.edid_firmware a cmdline.txt para evitar fallo de arranque."
+                )
             if res_init.returncode != 0:
                 err_i = res_init.stderr.decode("utf-8", errors="ignore").strip()
                 return (
