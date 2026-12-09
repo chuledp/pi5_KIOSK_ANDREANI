@@ -85,7 +85,7 @@ class TestKioskGuardian(unittest.TestCase):
             cmd_path = os.path.join(tmp_dir, "cmdline.txt")
 
             with open(cfg_path, "w", encoding="utf-8") as f:
-                f.write("# Config Pi 3\n[cm4]\notg_mode=1\n")
+                f.write("# Config Pi 3\narm_boost=1\n[cm4]\notg_mode=1\n")
             # Caso con PARTUUID (contiene 'D') y video=HDMI-A-1 sin bandera 'D'
             with open(cmd_path, "w", encoding="utf-8") as f:
                 f.write("console=tty1 root=PARTUUID=ABCD-02 video=HDMI-A-1:1920x1080@60 rootwait")
@@ -113,8 +113,10 @@ class TestKioskGuardian(unittest.TestCase):
                     cfg_res = f.read()
                 self.assertIn("[all]", cfg_res)
                 self.assertIn("hdmi_force_hotplug=1", cfg_res)
-                self.assertIn("boot_delay=5", cfg_res)
+                self.assertIn("config_hdmi_boost=4", cfg_res)
+                self.assertIn("boot_delay=10", cfg_res)
                 self.assertIn("dtparam=watchdog=on", cfg_res)
+                self.assertIn("# arm_boost=1", cfg_res)
                 self.assertNotIn("hdmi_force_hotplug:1=1", cfg_res)
 
                 st_after = get_system_hardening_status()

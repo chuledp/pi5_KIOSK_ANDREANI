@@ -415,19 +415,23 @@ def get_system_hardening_status() -> Dict[str, Any]:
 
 
 def configure_boot_resilience(
-    boot_delay: int = 5,
+    boot_delay: Optional[int] = None,
     watchdog_sec: int = 15,
     systemd_conf_dir: Optional[str] = None
 ) -> Tuple[bool, str]:
     """
     Configura resiliencia de arranque frente a cortes/subidas de térmica en sala de exposición:
-    1. 'boot_delay=5' bajo [all] en config.txt: retrasa el inicio del kernel 5 segundos para
-       dejar estabilizar la tensión 5V tras el pico de arranque de proyectores y luces.
-    2. Hardware Watchdog BCM2835/2837 ('dtparam=watchdog=on' en config.txt + drop-in de systemd
+    1. 'boot_delay=10' en Pi 3 (o '5' en Pi 4/5) bajo [all] en config.txt: retrasa el inicio
+       del kernel para dejar estabilizar la tensión 5V tras el pico de arranque de proyectores y luces.
+    2. En Pi 3 (1 HDMI): comenta 'arm_boost=1' para evitar picos de corriente/brown-out en el
+       paso de GPU (pantalla multicolor) al kernel ARM.
+    3. Hardware Watchdog BCM2835/2837 ('dtparam=watchdog=on' en config.txt + drop-in de systemd
        RuntimeWatchdogSec=15s en /etc/systemd/system.conf.d/kiosk-watchdog.conf): si el sistema
        se cuelga al arrancar o en operación, el hardware reinicia automáticamente la Pi a los 15 s.
     """
-    safe_delay = max(0, min(30, int(boot_delay)))
+    dual = has_dual_hdmi()
+    default_delay = 5 if dual else 10
+    safe_delay = max(0, min(30, int(default_delay if boot_delay is None else boot_delay)))
     # Límite físico del hardware watchdog Broadcom (bcm2835_wdt): 15 segundos máximo
     safe_wd = max(5, min(15, int(watchdog_sec)))
     target_sd_dir = systemd_conf_dir or SYSTEMD_WATCHDOG_DIR
@@ -436,17 +440,39 @@ def configure_boot_resilience(
     actions: List[str] = []
     errors: List[str] = []
 
-    # 1. config.txt: boot_delay + dtparam=watchdog=on bajo [all]
+    # 1. config.txt: boot_delay + dtparam=watchdog=on bajo [all] (+ bajar pico arm_boost en Pi 3)
     if config_txt and os.path.exists(config_txt):
         remounted = _ensure_boot_writable()
         try:
             with open(config_txt, "r", encoding="utf-8", errors="ignore") as f:
                 cfg_content = f.read()
 
+            updated_cfg = cfg_content
+            changed_cfg = False
+
+            # En Pi 3 (sin doble HDMI), desactivar arm_boost=1 reduce el pico de corriente en boot
+            if not dual and re.search(r"^\s*arm_boost\s*=\s*1\b", updated_cfg, flags=re.MULTILINE):
+                updated_cfg = re.sub(
+                    r"^(\s*)(arm_boost\s*=\s*1\b)",
+                    r"\1# \2  # Desactivado por Kiosk Guardian (evita brown-out en Pi 3)",
+                    updated_cfg,
+                    flags=re.MULTILINE
+                )
+                actions.append("arm_boost=1 desactivado para reducir pico de consumo al arrancar Pi 3")
+                changed_cfg = True
+
+            # Actualizar boot_delay si existe con valor menor al objetivo, o agregarlo bajo [all]
             lines_to_add: List[str] = []
-            if not RE_BOOT_DELAY.search(cfg_content):
+            bd_match = RE_BOOT_DELAY.search(updated_cfg)
+            if bd_match:
+                if int(bd_match.group(1)) < safe_delay:
+                    updated_cfg = RE_BOOT_DELAY.sub(f"boot_delay={safe_delay}", updated_cfg, count=1)
+                    actions.append(f"boot_delay actualizado a {safe_delay}s en {os.path.basename(config_txt)}")
+                    changed_cfg = True
+            else:
                 lines_to_add.append(f"boot_delay={safe_delay}")
-            if not RE_HW_WATCHDOG.search(cfg_content):
+
+            if not RE_HW_WATCHDOG.search(updated_cfg):
                 lines_to_add.append("dtparam=watchdog=on")
 
             if lines_to_add:
@@ -456,10 +482,13 @@ def configure_boot_resilience(
                     + "\n".join(lines_to_add)
                     + "\n"
                 )
-                ok_cf, err_cf = _write_file_privileged(config_txt, cfg_content.rstrip() + "\n" + block)
-                if ok_cf:
-                    actions.append(f"{', '.join(lines_to_add)} añadidos bajo [all] en {os.path.basename(config_txt)}")
-                else:
+                updated_cfg = updated_cfg.rstrip() + "\n" + block
+                actions.append(f"{', '.join(lines_to_add)} añadidos bajo [all] en {os.path.basename(config_txt)}")
+                changed_cfg = True
+
+            if changed_cfg:
+                ok_cf, err_cf = _write_file_privileged(config_txt, updated_cfg)
+                if not ok_cf:
                     errors.append(err_cf)
         except Exception as e:
             errors.append(f"Error actualizando {config_txt} con boot_delay/watchdog: {e}")
@@ -568,18 +597,18 @@ def enable_phase_cut_protection() -> Tuple[bool, str]:
         finally:
             _restore_boot_ro(remounted)
 
-    # 3b. Resiliencia de arranque ante picos de térmica (boot_delay=5 + Hardware Watchdog 15s)
-    ok_res, msg_res = configure_boot_resilience(boot_delay=5, watchdog_sec=15)
+    # 3b. Resiliencia de arranque ante picos de térmica (boot_delay + Hardware Watchdog 15s)
+    ok_res, msg_res = configure_boot_resilience(watchdog_sec=15)
     if ok_res:
         actions_taken.append(msg_res)
     else:
         errors.append(msg_res)
 
-    # 4. Habilitar OverlayFS y Boot Read-Only vía raspi-config
+    # 4. Habilitar OverlayFS y Boot Read-Only vía raspi-config (timeout 300s porque reconstruye initramfs en Pi 3)
     if shutil.which("raspi-config"):
         try:
-            r1 = _run_privileged(["raspi-config", "nonint", "enable_overlayfs"], timeout=15.0)
-            _run_privileged(["raspi-config", "nonint", "enable_bootro"], timeout=10.0)
+            r1 = _run_privileged(["raspi-config", "nonint", "enable_overlayfs"], timeout=300.0)
+            _run_privileged(["raspi-config", "nonint", "enable_bootro"], timeout=30.0)
             if r1.returncode == 0:
                 actions_taken.append("OverlayFS activado (Modo Solo Lectura)")
             else:
@@ -613,8 +642,8 @@ def disable_phase_cut_protection() -> Tuple[bool, str]:
         return False, "raspi-config no encontrado en este sistema."
 
     try:
-        _run_privileged(["raspi-config", "nonint", "disable_bootro"], timeout=10.0)
-        r2 = _run_privileged(["raspi-config", "nonint", "disable_overlayfs"], timeout=15.0)
+        _run_privileged(["raspi-config", "nonint", "disable_bootro"], timeout=30.0)
+        r2 = _run_privileged(["raspi-config", "nonint", "disable_overlayfs"], timeout=300.0)
         if r2.returncode == 0:
             return True, (
                 "🔓 MODO MANTENIMIENTO PROGRAMADO:\n"
@@ -831,7 +860,7 @@ def apply_projector_handshake_fix(
                         "# ========================================================\n"
                         "hdmi_force_hotplug=1\n"
                         "hdmi_drive=2\n"
-                        "config_hdmi_boost=7\n"
+                        "config_hdmi_boost=4\n"
                         "hdmi_group=1\n"
                         "hdmi_mode=16\n"
                         "disable_overscan=1\n"
@@ -863,9 +892,9 @@ def apply_projector_handshake_fix(
     finally:
         _restore_boot_ro(remounted)
 
-    # 3. Configurar resiliencia de arranque (boot_delay=5 + Hardware Watchdog 15s)
+    # 3. Configurar resiliencia de arranque (boot_delay 10s en Pi 3 / 5s en Pi 4/5 + Hardware Watchdog 15s)
     if not errors:
-        ok_res, msg_res = configure_boot_resilience(boot_delay=5, watchdog_sec=15)
+        ok_res, msg_res = configure_boot_resilience(watchdog_sec=15)
         if ok_res and "ya estaba activa" not in msg_res:
             actions.append(msg_res)
         elif not ok_res:
